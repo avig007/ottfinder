@@ -11,6 +11,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#070708">
 <link rel="manifest" href="/manifest.json">
+<script src="https://accounts.google.com/gsi/client" async defer></script>
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="icon" href="/icons/favicon-64.png" type="image/png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -405,6 +406,14 @@ html[data-dir="back"]::view-transition-new(root){animation-name:vt-in-back}
 }
 @media (max-width:370px){.filters{grid-template-columns:1fr}.thead{grid-template-columns:96px minmax(0,1fr)}.thead h2{font-size:1.45rem}.phead{grid-template-columns:92px minmax(0,1fr)}.phead .face{width:92px;height:92px}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}img.fade{opacity:1}}
+.acct{display:flex;align-items:center;gap:8px}
+.acct-btn{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:0 14px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--fg);font-weight:700;font-size:.9rem;cursor:pointer}
+.acct-btn img{width:26px;height:26px;border-radius:50%}
+.acct-btn .dot{width:8px;height:8px;border-radius:50%;background:#3ecf8e}
+.acct-btn .dot.off{background:var(--muted)}
+.sheet .gwrap{min-height:44px;display:flex;justify-content:center;margin:6px 0 4px}
+.sheet .syncline{font-size:.86rem;color:var(--muted);margin:2px 0 12px}
+@media (max-width:420px){.acct-btn .lbl{display:none}}
 </style>
 </head>
 <body>
@@ -415,7 +424,10 @@ html[data-dir="back"]::view-transition-new(root){animation-name:vt-in-back}
       <img class="mark" src="/icons/logo-128.png" srcset="/icons/logo-128.png 1x, /icons/logo-256.png 2x" width="48" height="48" alt="">
       <h1>OTT <span>Finder</span></h1>
     </button>
+    <div class="acct">
+    <button class="acct-btn press" id="acct-btn" aria-label="Sign in to sync your watchlists"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/></svg><span class="lbl">Sign in</span></button>
     <button class="lists-btn press" id="lists-btn" aria-label="Your watchlists"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4.5L5 21V4a1 1 0 0 1 1-1z"/></svg>Lists <span class="count" id="lists-count" hidden>0</span></button>
+    </div>
   </header>
   <p class="sub">Where to watch any movie or series in India, and whether it costs extra.</p>
 
@@ -1129,7 +1141,7 @@ const WL = {
     if (d && Array.isArray(d.lists) && d.lists.length) return d;
     return { lists: [{ id: "watchlist", name: "Watchlist", items: [], created: Date.now() }] };
   },
-  save(d) { store.set("lists", d); updateListsBadge(); },
+  save(d, fromCloud) { d.updated = fromCloud ? (d.updated || Date.now()) : Date.now(); store.set("lists", d); updateListsBadge(); if (!fromCloud && window.Cloud) Cloud.queue(); },
   lists() { return this.data().lists; },
   get(id) { return this.lists().find((l) => l.id === id); },
   listsWith(key) { return this.lists().filter((l) => l.items.some((it) => it.key === key)).map((l) => l.id); },
@@ -1373,6 +1385,133 @@ async function showList(id, keepScroll) {
   if (n === listSeq && parse(location.hash).v === "list" && parse(location.hash).id === id) { keepScroll = true; draw(); }
 }
 updateListsBadge();
+
+/* ============ Google sign-in + watchlist sync (free: Google sign-in + Vercel Blob) ============ */
+var Cloud = (() => {
+  let cfg = null, token = store.get("gtok", null), user = store.get("guser", null), timer = null, busy = false;
+  const payload = (t) => { try { const p = t.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"); return JSON.parse(decodeURIComponent(atob(p).split("").map((c) => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2)).join(""))); } catch { return null; } };
+  const valid = () => { const p = token && payload(token); return !!p && p.exp * 1000 > Date.now() + 60e3; };
+  const signedIn = () => !!user;
+  async function call(method, body) {
+    const r = await fetch("/api/watchlists", { method, headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: body ? JSON.stringify(body) : undefined });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401) { token = null; store.set("gtok", null); paint(); throw new Error("expired"); }
+    if (!r.ok) throw new Error(j.error || "Sync failed");
+    return j;
+  }
+  // Combine two copies: every list and every title from both, newest details win.
+  function merge(a, b) {
+    const out = { lists: [], updated: Date.now() };
+    const byId = new Map();
+    for (const src of [b, a]) for (const l of (src?.lists || [])) {
+      const cur = byId.get(l.id);
+      if (!cur) { byId.set(l.id, { ...l, items: [...l.items] }); continue; }
+      const keys = new Map(cur.items.map((it) => [it.key, it]));
+      for (const it of l.items) { const k = keys.get(it.key); if (!k) cur.items.push(it); else if (it.watched && !k.watched) k.watched = true; }
+    }
+    out.lists = [...byId.values()];
+    return out.lists.length ? out : null;
+  }
+  async function pull() {
+    if (!signedIn() || !valid() || busy) return;
+    busy = true; paint("Syncing…");
+    try {
+      const { data: remote } = await call("GET");
+      const local = WL.data(), synced = store.get("syncedAt", 0);
+      let next;
+      if (!remote) next = local;
+      else if ((local.updated || 0) > synced) next = merge(local, remote) || remote;   // changes made here since last sync
+      else next = remote;
+      WL.save(next, true);
+      await call("PUT", { data: next });
+      store.set("syncedAt", Date.now());
+      refreshViews(); paint();
+    } catch (e) { paint(e.message === "expired" ? "" : "Sync paused"); }
+    busy = false;
+  }
+  async function push() {
+    if (!signedIn() || !valid()) return;
+    try { await call("PUT", { data: WL.data() }); store.set("syncedAt", Date.now()); paint(); }
+    catch (e) { paint(e.message === "expired" ? "" : "Sync paused"); }
+  }
+  const queue = () => { if (!signedIn()) return; clearTimeout(timer); timer = setTimeout(push, 1200); };
+  function refreshViews() {
+    const h = parse(location.hash);
+    if (h.v === "lists") showLists(); else if (h.v === "list") showList(h.id, true);
+    document.querySelectorAll("[data-save]").forEach((b) => syncSaveButtons(b.dataset.save));
+  }
+  function onCredential(r) {
+    token = r.credential; const p = payload(token);
+    user = p ? { name: p.name, given: p.given_name, email: p.email, pic: p.picture } : null;
+    store.set("gtok", token); store.set("guser", user);
+    closeSheet(); paint(); toast(`Signed in as ${user?.email || "you"}. Your lists will sync.`); pull();
+  }
+  function initGoogle() {
+    if (!cfg?.googleClientId || !window.google?.accounts?.id) return false;
+    google.accounts.id.initialize({ client_id: cfg.googleClientId, callback: onCredential, auto_select: true, cancel_on_tap_outside: true, use_fedcm_for_prompt: true });
+    return true;
+  }
+  function paint(status) {
+    const b = $("acct-btn"); if (!b) return;
+    if (user) {
+      const live = valid();
+      b.innerHTML = `${user.pic ? `<img src="${esc(user.pic)}" alt="" referrerpolicy="no-referrer">` : ""}<span class="lbl">${esc(status || user.given || "Account")}</span><span class="dot${live ? "" : " off"}" aria-hidden="true"></span>`;
+      b.setAttribute("aria-label", live ? `Signed in as ${user.email}. Watchlists sync is on.` : `Signed in as ${user.email}. Sign in again to resume sync.`);
+    } else {
+      b.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/></svg><span class="lbl">Sign in</span>`;
+      b.setAttribute("aria-label", "Sign in to sync your watchlists");
+    }
+  }
+  function openAccount() {
+    closeSheet();
+    sheetReturn = document.activeElement;
+    const bg = document.createElement("div"); bg.className = "sheet-bg"; bg.id = "sheet-bg";
+    const sh = document.createElement("div"); sh.className = "sheet"; sh.id = "sheet";
+    sh.setAttribute("role", "dialog"); sh.setAttribute("aria-modal", "true"); sh.setAttribute("aria-labelledby", "sheet-title");
+    const ready = cfg?.googleClientId;
+    if (user && valid()) {
+      sh.innerHTML = `<div class="grab" aria-hidden="true"></div><h2 id="sheet-title">${esc(user.name || "Your account")}</h2>
+        <p class="sub2">${esc(user.email)}</p><p class="syncline">Your watchlists are saved to your account and sync across your phone and computer.</p>
+        <button class="btn" type="button" id="acct-sync">Sync now</button>
+        <button class="btn ghost sheet-done" type="button" id="acct-out">Sign out</button>`;
+    } else {
+      sh.innerHTML = `<div class="grab" aria-hidden="true"></div><h2 id="sheet-title">${user ? "Sign in again" : "Sign in to sync watchlists"}</h2>
+        <p class="sub2">Keep your watchlists safe and see them on every device. We only use your name and email.</p>
+        <div class="gwrap" id="gbtn">${ready ? "" : "<span class='syncline'>Sign-in isn't set up yet.</span>"}</div>
+        <button class="btn ghost sheet-done" type="button" id="sheet-done">Not now</button>`;
+    }
+    bg.onclick = closeSheet;
+    sh.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSheet(); });
+    document.body.append(bg, sh);
+    sh.querySelector("#sheet-done")?.addEventListener("click", closeSheet);
+    sh.querySelector("#acct-sync")?.addEventListener("click", () => { closeSheet(); pull(); });
+    sh.querySelector("#acct-out")?.addEventListener("click", () => {
+      token = null; user = null; store.set("gtok", null); store.set("guser", null); store.set("syncedAt", 0);
+      try { google.accounts.id.disableAutoSelect(); } catch {}
+      closeSheet(); paint(); toast("Signed out. Your lists stay on this device.");
+    });
+    if (ready && sh.querySelector("#gbtn") && initGoogle()) {
+      google.accounts.id.renderButton(sh.querySelector("#gbtn"), { theme: "filled_black", size: "large", shape: "pill", text: "continue_with", width: 280 });
+    }
+    sh.querySelector("button")?.focus();
+  }
+  async function start() {
+    paint();
+    $("acct-btn").addEventListener("click", openAccount);
+    try { cfg = await (await fetch("/api/config")).json(); } catch { cfg = {}; }
+    if (!cfg.googleClientId || !cfg.syncReady) return;
+    const wait = (n = 0) => { if (window.google?.accounts?.id) boot(); else if (n < 40) setTimeout(() => wait(n + 1), 250); };
+    const boot = () => {
+      initGoogle();
+      if (user && valid()) pull();
+      else if (user) { try { google.accounts.id.prompt(); } catch {} }   // quietly renew an expired sign-in
+    };
+    wait();
+    addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && user && valid()) pull(); });
+  }
+  return { queue, start, signedIn };
+})();
+Cloud.start();
 
 /* ============ home: filters + ranked list ============ */
 const GENRES = {

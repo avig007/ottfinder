@@ -40,7 +40,16 @@ Then go to **Deployments → ⋯ → Redeploy**.
 
 Prefer keeping keys as GitHub secrets, like CutTrack? Add `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY` and `VERCEL_TOKEN` under this repo's Settings → Secrets and variables → Actions, then run **Actions → Sync keys to Vercel → Run workflow**. It copies them into Vercel and redeploys.
 
-### 5. Put it on your iPhone
+### 5. Turn on Google sign-in (synced watchlists)
+Watchlists always work on the device. Signing in with Google also saves them to your account, so they sync across your phone and computer. It costs nothing: Google sign-in is free, and lists are stored privately in Vercel Blob (free tier), one small file per user.
+
+1. Google Cloud Console → APIs & Services → Credentials → your OAuth client ID (Web application). You can reuse the one made for MBA Compass.
+2. Under **Authorised JavaScript origins**, add `https://ottfinder.vercel.app`.
+3. Vercel → ottfinder → Settings → Environment Variables → add `GOOGLE_CLIENT_ID` = that client ID → Redeploy.
+
+`BLOB_READ_WRITE_TOKEN` is already connected (store: `ottfinder-watchlists`, private, Mumbai).
+
+### 6. Put it on your iPhone
 Open the Vercel URL in Safari → Share → **Add to Home Screen**.
 
 ## Notes
@@ -61,5 +70,7 @@ Open the Vercel URL in Safari → Share → **Add to Home Screen**.
 - `api/_enrich.js`: adds ratings and included-with apps to a list of titles
 - `api/similar.js`: "More like this" on each title page
 - `api/batch.js`: live ratings and where-to-watch for the titles in a watchlist
+- `api/watchlists.js`: saves and loads each signed-in user's watchlists (Google sign-in checked on every call)
+- `api/config.js`: tells the app the Google sign-in client ID
 - `public/icons/`: app logo and home-screen icons
 - `api/_tmdb.js`, `api/_omdb.js`: shared helpers (read `TMDB_TOKEN` and `OMDB_KEY`)
